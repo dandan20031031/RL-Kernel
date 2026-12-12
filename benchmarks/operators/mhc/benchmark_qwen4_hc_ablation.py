@@ -75,17 +75,28 @@ def _combine_benchmark(inputs, backend, vllm, stream):
     if vllm is not None:
         native = partial(vllm.hc_combine_norm, residual, block, injection, weight, 1e-6, STREAMS)
         runs["vllm_fused"] = native
-        runs["vllm_split"] = lambda: vllm.grouped_gemma_rmsnorm(
-            vllm.hc_combine(residual, block, injection, STREAMS), weight, 1e-6, STREAMS
-        )
-        native_drift = first_drift(
-            {"residual": left[0], "normalized": left[1]},
-            dict(zip(("residual", "normalized"), native(), strict=True)),
-        )
+
+        def native_split():
+            updated = vllm.hc_combine(residual, block, injection, STREAMS)
+            return updated, vllm.grouped_gemma_rmsnorm(updated, weight, 1e-6, STREAMS)
+
+        runs["vllm_split"] = native_split
+        names = ("residual", "normalized")
+        with torch.no_grad():
+            original = residual.clone()
+            fused_trace = dict(zip(names, native(), strict=True))
+            split_trace = dict(zip(names, native_split(), strict=True))
+            _check((original,), (residual,), ("residual",))
+        native_drift = first_drift(dict(zip(names, left, strict=True)), fused_trace)
+        split_drift = first_drift(fused_trace, split_trace)
     else:
-        native_drift = None
+        native_drift = split_drift = None
     with torch.no_grad():
-        return {"forward_us": _median_us(runs, stream), "vllm_first_drift": native_drift}
+        return {
+            "forward_us": _median_us(runs, stream),
+            "vllm_first_drift": native_drift,
+            "vllm_split_vs_fused": {"measured": vllm is not None, "drift": split_drift},
+        }
 
 
 def _load_optional_qw4_13(parser, *, required: bool):

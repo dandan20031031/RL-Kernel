@@ -38,6 +38,8 @@ def lowrank_trace(
     def store(value: Tensor, point: str) -> Tensor:
         return value if point == omit_cast else value.to(normalized.dtype).float()
 
+    if up_weight.shape[0] != normalized.shape[-1]:
+        raise ValueError("up_weight output width must equal normalized width")
     rank = up_weight.shape[1]
     if down_weight.shape[0] < rank or rank < down_weight.shape[0] < rank + STREAMS:
         raise ValueError(
@@ -45,6 +47,8 @@ def lowrank_trace(
         )
     down = F.linear(normalized.float(), down_weight.float())
     result = {"down": store(down[:, :rank], "down")}
+    if down.shape[1] >= rank + STREAMS:
+        result["injection"] = down[:, rank : rank + STREAMS].to(normalized.dtype)
     result["silu"] = store(F.silu(result["down"] / STREAMS), "silu")
     result["up"] = store(F.linear(result["silu"], up_weight.float()), "up")
     values = normalized.float().unflatten(1, (STREAMS, -1))
@@ -53,8 +57,6 @@ def lowrank_trace(
     for stream in stream_order:
         acc = torch.addcmul(acc, values[:, stream], gates[:, stream])
     result["mixed"] = (acc / STREAMS).to(normalized.dtype)
-    if down.shape[1] >= rank + STREAMS:
-        result["injection"] = down[:, rank : rank + STREAMS].to(normalized.dtype)
     return result
 
 

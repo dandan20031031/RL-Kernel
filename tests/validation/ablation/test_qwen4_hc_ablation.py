@@ -13,6 +13,31 @@ from rl_engine.validation.ablation.qwen4_hc import (
 pytestmark = pytest.mark.unit
 
 
+def test_cast_points_and_injection_follow_projection_order():
+    assert CAST_POINTS == ("down", "silu", "up")
+    x = torch.ones((1, 16), dtype=torch.bfloat16)
+    trace = lowrank_trace(x, torch.ones(8, 16), torch.ones(16, 4))
+    assert tuple(trace) == ("down", "injection", "silu", "up", "mixed")
+    changed = dict(trace, injection=-trace["injection"], mixed=-trace["mixed"])
+    assert first_drift(trace, changed) == {"tensor": "injection", "bit_mismatched_elements": 4}
+
+
+def test_gate_width_cannot_broadcast_across_hidden_dimension():
+    x = torch.ones((1, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="up_weight output width"):
+        lowrank_trace(x, torch.ones(4, 16), torch.ones(4, 4))
+
+
+def test_first_drift_rejects_incompatible_traces():
+    x = torch.zeros(2)
+    for lhs, rhs in (({"x": x}, {}), ({}, {"x": x})):
+        with pytest.raises(ValueError, match="tensor names"):
+            first_drift(lhs, rhs)
+    for other in (x.reshape(1, 2), x.bfloat16()):
+        with pytest.raises(ValueError, match="shape or dtype differs for x"):
+            first_drift({"x": x}, {"x": other})
+
+
 @pytest.mark.parametrize("point", CAST_POINTS)
 def test_cast_ablation_reports_the_changed_boundary(point):
     generator = torch.Generator().manual_seed(26)

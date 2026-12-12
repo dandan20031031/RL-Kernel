@@ -45,6 +45,12 @@ while `vllm_shared_gemm` shares QW4-13's deterministic GEMMs to isolate the
   write-back product early changed 2,427,275 residual elements. A constructed
   cancellation fixture also exercises stream order at one token.
 
+A separate check compares vLLM split and fused outputs before timing
+(`combine_norm.vllm_split_vs_fused`). In two runs with the same inputs on
+SM120, the updated residuals matched bitwise. The normalized outputs differed
+in 1, 0 and 20 BF16 elements at 1, 33 and 1024 tokens respectively. The latency
+comparison below therefore covers numerically distinct vLLM paths.
+
 ## Forward latency
 
 Times are µs per call, reported as the median of three runs. Each run times 31
