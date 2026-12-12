@@ -31,12 +31,14 @@ def lowrank_mix(normalized, down_weight, up_weight, *, linear=F.linear, gate_mix
 
 
 def write_back(residual: Tensor, block_output: Tensor, injection_logits: Tensor | None) -> Tensor:
+    streams = residual.unflatten(1, (STREAMS, HIDDEN)).float()
     update = block_output.float()[:, None, :]
     if injection_logits is not None:
         gain = 2 * (injection_logits.float() / STREAMS).sigmoid()
-        update = update * gain[..., None]
-
-    return (residual.unflatten(1, (STREAMS, HIDDEN)).float() + update).flatten(1).to(residual.dtype)
+        result = torch.addcmul(streams, update, gain[..., None])
+    else:
+        result = streams + update
+    return result.flatten(1).to(residual.dtype)
 
 
 def write_back_vjp(

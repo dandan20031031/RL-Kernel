@@ -35,8 +35,9 @@ def _check_inputs(first: Tensor, second: Tensor, third: Tensor | None, *, launch
         raise ValueError("Qwen4 HC staged backends are CPU and NVIDIA CUDA")
     if launch_pdl and sm < 9:
         raise ValueError("Programmatic dependent launch requires NVIDIA SM90 or newer")
-    if not sm:
-        return
+
+
+def _check_gemm_range(*tensors: Tensor) -> None:
     # The inherited Triton GEMM addresses an operand relative to its data pointer.
     if any(
         max(x.numel(), (x.shape[0] - 1) * x.stride(0) + (x.shape[1] - 1) * x.stride(1)) >= 2**31
@@ -68,6 +69,7 @@ def qwen4_hc_lowrank_mix(
         with torch.autocast(normalized.device.type, enabled=False):
             return reference.lowrank_mix(normalized, down_weight, up_weight)
 
+    _check_gemm_range(normalized, down_weight, up_weight)
     from rl_engine.backends.cuda.mhc.qwen4_hc import gate_mix_cuda, linear_cuda
 
     with torch.cuda.device(normalized.device):

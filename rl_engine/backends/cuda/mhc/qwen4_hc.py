@@ -179,8 +179,8 @@ def _write_back(
     launch_pdl: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    stream = tl.arange(0, HC)
+    col = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    stream = tl.arange(0, HC).to(tl.int64)
     offset = stream[:, None] * H + col[None, :]
     if launch_pdl:
         tl.extra.cuda.gdc_wait()

@@ -181,6 +181,33 @@ def test_write_back_vjp_preserves_fp32_cotangent(device):
     torch.testing.assert_close(actual, (grad.bfloat16(), d_block, d_injection), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_public_write_back_reduces_bf16_cotangents_in_fp32(device):
+    residual = torch.zeros((1, WIDTH), dtype=torch.bfloat16, device=device, requires_grad=True)
+    block = residual.new_ones((1, HIDDEN), requires_grad=True)
+    logits = residual.new_zeros((1, STREAMS), requires_grad=True)
+    grad = torch.zeros_like(residual)
+    grad[0, :3] = grad.new_tensor([1, 2**-9, -1])
+    grad[0, HIDDEN] = 2**-9
+    grad[0, 2 * HIDDEN] = -1
+    inputs = (residual, block, logits)
+    actual = torch.autograd.grad(qwen4_hc_write_back(*inputs), inputs, grad)
+    expected_block = torch.zeros_like(block)
+    expected_block[0, :3] = grad.new_tensor([2**-9, 2**-9, -1])
+    expected_logits = grad.new_tensor([[2**-12, 2**-12, -0.125, 0]])
+    torch.testing.assert_close(actual, (grad, expected_block, expected_logits), rtol=0, atol=0)
+
+
+def test_cpu_write_back_rounds_after_multiply_add():
+    residual = torch.zeros((1, WIDTH), dtype=torch.bfloat16)
+    block = residual.new_zeros((1, HIDDEN))
+    logits = residual.new_zeros((1, STREAMS))
+    residual[0, 0], block[0, 0], logits[0, 0] = -2.328125, 1.9609375, 1.515625
+    # For the FP32 gain 0x3f97f6c7, rounding the product separately gives 0xb886.
+    updated = qwen4_hc_write_back(residual, block, logits)
+    assert updated.view(torch.int16)[0, 0].item() & 0xFFFF == 0xB885
+
+
 def test_invalid_shapes_and_dtype_fail_at_entry():
     x, down, up = _inputs(1, "cpu")
     with pytest.raises(ValueError, match="projection shape"):
@@ -199,7 +226,21 @@ def test_invalid_shapes_and_dtype_fail_at_entry():
 def test_virtual_batch_exceeding_gemm_index_range_is_rejected():
     x, down, up = _inputs(1, "cuda")
     with pytest.raises(ValueError, match="index range"):
-        qwen4_hc_lowrank_mix(x.expand(2**31 // WIDTH, -1), down, up)
+        qwen4_hc_lowrank_mix(x.expand(2**31 // WIDTH + 1, -1), down, up)
+
+
+@CUDA
+def test_write_back_dispatch_is_independent_of_gemm_index_limit(monkeypatch):
+    from rl_engine.backends.cuda.mhc import qwen4_hc
+
+    # Exercise dispatch without materializing a 4 GiB result.
+    tokens = 2**31 // WIDTH + 1
+    row = torch.zeros((1, WIDTH), dtype=torch.bfloat16, device="cuda")
+    residual = row.expand(tokens, -1)
+    block = row[:, :HIDDEN].expand(tokens, -1)
+    sentinel = object()
+    monkeypatch.setattr(qwen4_hc, "write_back_cuda", lambda *args, **kwargs: sentinel)
+    assert qwen4_hc_write_back(residual, block) is sentinel
 
 
 @CUDA
