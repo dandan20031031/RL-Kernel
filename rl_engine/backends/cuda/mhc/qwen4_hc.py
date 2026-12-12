@@ -53,11 +53,12 @@ class _Linear(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
-        grad = grad.contiguous()
-        return (
-            _matmul(grad, weight) if ctx.needs_input_grad[0] else None,
-            _matmul(grad.t(), x) if ctx.needs_input_grad[1] else None,
-        )
+        with torch.cuda.device(x.device):
+            grad = grad.contiguous()
+            return (
+                _matmul(grad, weight) if ctx.needs_input_grad[0] else None,
+                _matmul(grad.t(), x) if ctx.needs_input_grad[1] else None,
+            )
 
 
 def linear_cuda(x, weight):
@@ -142,18 +143,19 @@ class _GateMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         x, logits = ctx.saved_tensors
-        dx = x.new_empty(x.shape) if ctx.needs_input_grad[0] else None
-        d_logits = logits.new_empty(logits.shape) if ctx.needs_input_grad[1] else None
-        _mix_backward[(x.shape[0], x.shape[1] // _EPILOGUE_TILE)](
-            x,
-            logits,
-            grad,
-            dx,
-            d_logits,
-            *x.stride(),
-            *logits.stride(),
-            *grad.stride(),
-        )
+        with torch.cuda.device(x.device):
+            dx = x.new_empty(x.shape) if ctx.needs_input_grad[0] else None
+            d_logits = logits.new_empty(logits.shape) if ctx.needs_input_grad[1] else None
+            _mix_backward[(x.shape[0], x.shape[1] // _EPILOGUE_TILE)](
+                x,
+                logits,
+                grad,
+                dx,
+                d_logits,
+                *x.stride(),
+                *logits.stride(),
+                *grad.stride(),
+            )
         return dx, d_logits, None
 
 

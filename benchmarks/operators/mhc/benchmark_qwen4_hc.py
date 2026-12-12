@@ -49,7 +49,7 @@ def _median_us(variants, stream):
 
 def _backward(forward, inputs, stream):
     with torch.cuda.stream(stream):
-        outputs = forward()
+        outputs = tuple(t for t in forward() if t is not None)
         gradients = tuple(torch.ones_like(t) for t in outputs)
         stream.synchronize()
     return partial(torch.autograd.grad, outputs, inputs, gradients, retain_graph=True)
