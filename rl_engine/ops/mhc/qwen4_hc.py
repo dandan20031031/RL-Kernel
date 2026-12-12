@@ -72,14 +72,13 @@ def qwen4_hc_lowrank_mix(
     _check_gemm_range(normalized, down_weight, up_weight)
     from rl_engine.backends.cuda.mhc.qwen4_hc import gate_mix_cuda, linear_cuda
 
-    with torch.cuda.device(normalized.device):
-        return reference.lowrank_mix(
-            normalized,
-            down_weight,
-            up_weight,
-            linear=linear_cuda,
-            gate_mix=partial(gate_mix_cuda, launch_pdl=launch_pdl),
-        )
+    return reference.lowrank_mix(
+        normalized,
+        down_weight,
+        up_weight,
+        linear=linear_cuda,
+        gate_mix=partial(gate_mix_cuda, launch_pdl=launch_pdl),
+    )
 
 
 def qwen4_hc_write_back(
@@ -100,7 +99,6 @@ def qwen4_hc_write_back(
     if residual.is_cuda and tokens:
         from rl_engine.backends.cuda.mhc.qwen4_hc import write_back_cuda
 
-        with torch.cuda.device(residual.device):
-            return write_back_cuda(residual, block_output, injection_logits, launch_pdl=launch_pdl)
+        return write_back_cuda(residual, block_output, injection_logits, launch_pdl=launch_pdl)
 
     return reference.write_back(residual, block_output, injection_logits)

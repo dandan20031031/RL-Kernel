@@ -14,13 +14,14 @@ from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
 from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH, write_back_vjp
 
 _EPILOGUE_TILE = 512
+_GEMM_TILE_M = 32
 
 
 def _matmul(a, b):
     m, k = a.shape
     n = b.shape[1]
     out = a.new_empty((m, n))
-    block_m = 32
+    block_m = _GEMM_TILE_M
     block_n = 64 if n == WIDTH else 32
     # Launch the existing FP32 accumulator kernel with BF16 tensor-core inputs.
     # The K tile and accumulation order are fixed for all batch sizes.
@@ -62,7 +63,8 @@ class _Linear(torch.autograd.Function):
 
 
 def linear_cuda(x, weight):
-    return _Linear.apply(x, weight)
+    with torch.cuda.device(x.device):
+        return _Linear.apply(x, weight)
 
 
 @triton.jit
@@ -160,7 +162,8 @@ class _GateMix(torch.autograd.Function):
 
 
 def gate_mix_cuda(x, logits, *, launch_pdl=False):
-    return _GateMix.apply(x, logits, launch_pdl)
+    with torch.cuda.device(x.device):
+        return _GateMix.apply(x, logits, launch_pdl)
 
 
 @triton.jit
@@ -225,4 +228,5 @@ class _WriteBack(torch.autograd.Function):
 
 
 def write_back_cuda(residual, block, injection, *, launch_pdl=False):
-    return _WriteBack.apply(residual, block, injection, launch_pdl)
+    with torch.cuda.device(residual.device):
+        return _WriteBack.apply(residual, block, injection, launch_pdl)

@@ -76,6 +76,9 @@ def test_fp16_autocast_preserves_bf16_contract(device, tokens):
     expected = _mix_and_write_back(*inputs)
     with torch.autocast(device, dtype=torch.float16):
         actual = _mix_and_write_back(*inputs)
+    for result, width in zip(actual, (HIDDEN, STREAMS, WIDTH), strict=True):
+        assert result.shape == (tokens, width)
+        assert result.dtype == torch.bfloat16
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -101,17 +104,22 @@ def test_cuda_uses_tensor_device():
 
 
 @CUDA
-def test_cuda_batch_invariance_on_both_sides_of_m_tile():
-    x, down, up = _inputs(33, "cuda", strided=True)
+@pytest.mark.parametrize("side", [-1, 0])
+def test_cuda_batch_invariance_on_both_sides_of_m_tile(side):
+    from rl_engine.backends.cuda.mhc.qwen4_hc import _GEMM_TILE_M
+
+    index = _GEMM_TILE_M + side
+    target = slice(index, index + 1)
+    x, down, up = _inputs(_GEMM_TILE_M + 1, "cuda", strided=True)
     batch = qwen4_hc_lowrank_mix(x, down, up)
-    row = qwen4_hc_lowrank_mix(x[17:18], down, up)
-    _assert_same_bits((t[17:18] for t in batch), row)
+    row = qwen4_hc_lowrank_mix(x[target], down, up)
+    _assert_same_bits((t[target] for t in batch), row)
 
     # An unrelated row has zero adjoint in this per-token VJP comparison.
     grads = tuple(torch.zeros_like(t) for t in batch)
     single_grads = tuple(torch.ones_like(t) for t in row)
     for full, part in zip(grads, single_grads, strict=True):
-        full[17:18].copy_(part)
+        full[target].copy_(part)
     dx = torch.autograd.grad(batch, x, grads)[0]
     dx_row = torch.autograd.grad(row, x, single_grads)[0]
     assert torch.equal(dx.view(torch.int16), dx_row.view(torch.int16))
@@ -231,16 +239,15 @@ def test_virtual_batch_exceeding_gemm_index_range_is_rejected():
 
 @CUDA
 def test_write_back_dispatch_is_independent_of_gemm_index_limit(monkeypatch):
-    from rl_engine.backends.cuda.mhc import qwen4_hc
+    from rl_engine.ops.mhc import qwen4_hc
 
-    # Exercise dispatch without materializing a 4 GiB result.
-    tokens = 2**31 // WIDTH + 1
-    row = torch.zeros((1, WIDTH), dtype=torch.bfloat16, device="cuda")
-    residual = row.expand(tokens, -1)
-    block = row[:, :HIDDEN].expand(tokens, -1)
-    sentinel = object()
-    monkeypatch.setattr(qwen4_hc, "write_back_cuda", lambda *args, **kwargs: sentinel)
-    assert qwen4_hc_write_back(residual, block) is sentinel
+    def reject_gemm(*tensors):
+        pytest.fail("standalone write-back must not enter the GEMM range check")
+
+    monkeypatch.setattr(qwen4_hc, "_check_gemm_range", reject_gemm)
+    residual = torch.zeros((1, WIDTH), dtype=torch.bfloat16, device="cuda")
+    block = residual.new_ones((1, HIDDEN))
+    assert torch.equal(qwen4_hc_write_back(residual, block), torch.ones_like(residual))
 
 
 @CUDA
