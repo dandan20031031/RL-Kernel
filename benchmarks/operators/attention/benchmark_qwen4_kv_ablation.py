@@ -68,6 +68,16 @@ def _edge_fixture(rand):
 def _check_pages(write, quantize, dequantize, roundtrip, key, value):
     slots = torch.tensor([15, 16, -1, 47, 5], device=key.device)
     active = slots >= 0
+    # Compare payload bytes directly, independently of NaN propagation on decode.
+    probe = key[:1].clone()
+    probe[0, 0, :48:16] = probe.new_tensor([float("inf"), -float("inf"), float("nan")])
+    probe[0, 0, 1:48:16] = -448.0
+    page = torch.zeros((1, PAGE_SIZE, HEADS, DIM * 9 // 16), dtype=torch.uint8, device=key.device)
+    write(page, slots[:1], probe)
+    expected = packed_rows(*nvfp4_quantize(probe))
+    actual = read_paged_rows(page, slots[:1], page_size=PAGE_SIZE)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(packed_rows(*quantize(probe)), expected, rtol=0, atol=0)
     for rows in (key, value):
         cache = torch.full(
             (3, PAGE_SIZE, HEADS, DIM * 9 // 16), 173, dtype=torch.uint8, device=key.device
@@ -75,7 +85,10 @@ def _check_pages(write, quantize, dequantize, roundtrip, key, value):
         write(cache, slots, rows)
         codes, scales = quantize(rows[active])
         torch.testing.assert_close(
-            read_paged_rows(cache, slots[active]), packed_rows(codes, scales), rtol=0, atol=0
+            read_paged_rows(cache, slots[active], page_size=PAGE_SIZE),
+            packed_rows(codes, scales),
+            rtol=0,
+            atol=0,
         )
         restored = dequantize(codes, scales)
         torch.testing.assert_close(

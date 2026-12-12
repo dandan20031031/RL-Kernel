@@ -4,9 +4,6 @@ import pytest
 import torch
 
 from rl_engine.validation.ablation.qwen4_kv import (
-    E4M3_NAN_BYTE,
-    SCALE_MAX,
-    SCALE_MIN,
     fp8_roundtrip,
     kv_variants,
     nvfp4_dequantize,
@@ -53,8 +50,8 @@ def test_nvfp4_reference_preserves_signed_zero_ties_and_scale_clamps():
     # Python treats -0.0 == 0.0, so verify the dequantized sign bits explicitly.
     assert torch.signbit(restored[0, 0]).item() is True
     assert torch.signbit(restored[0, 1]).item() is False
-    assert scales[1, 0].float().item() == SCALE_MIN
-    assert scales[2, 0].float().item() == SCALE_MAX
+    assert scales[1, 0].float().item() == 2.0**-9
+    assert scales[2, 0].float().item() == 448.0
     assert torch.equal(
         nvfp4_roundtrip(row.bfloat16()).view(torch.int16),
         nvfp4_dequantize(codes, scales).view(torch.int16),
@@ -65,6 +62,7 @@ def test_nvfp4_reference_preserves_signed_zero_ties_and_scale_clamps():
     assert not strided_fp32.is_contiguous()
     strided_codes, strided_scales = nvfp4_quantize(strided_fp32)
     assert torch.equal(strided_codes, codes)
+    assert torch.equal(strided_scales.view(torch.uint8), scales.view(torch.uint8))
     packed = packed_rows(codes, scales)
     sliced_scales = packed[..., -1:]
     assert not sliced_scales.is_contiguous()
@@ -73,10 +71,20 @@ def test_nvfp4_reference_preserves_signed_zero_ties_and_scale_clamps():
         restored,
     )
 
-    non_finite = torch.zeros((1, 16), dtype=torch.bfloat16)
-    non_finite[0, 3] = float("nan")
-    _, bad_scales = nvfp4_quantize(non_finite)
-    assert bad_scales.view(torch.uint8).item() == E4M3_NAN_BYTE
+
+def test_nonfinite_group_keeps_vllm_payload_and_marks_only_its_scale_invalid():
+    row = torch.zeros(64, dtype=torch.bfloat16)
+    row[0:48:16] = torch.tensor([float("inf"), -float("inf"), float("nan")]).bfloat16()
+    row[1:48:16] = -448.0
+    codes, scales = nvfp4_quantize(row)
+    # Low nibble: +6, -6 or zero magnitude. High nibble: -1 at coding scale 448.
+    assert codes[0].item() == 0xA7
+    assert codes[8].item() == 0xAF
+    assert codes[16].item() & 0xF7 == 0xA0  # Ignore the NaN sign.
+    assert scales.view(torch.uint8).tolist() == [0x7F, 0x7F, 0x7F, 0x01]
+    restored = nvfp4_dequantize(codes, scales)
+    assert torch.isnan(restored[:48]).all()
+    assert torch.count_nonzero(restored[48:]) == 0
 
 
 def test_selected_attention_preserves_gqa_head_mapping_and_masks_partial_blocks():
@@ -130,10 +138,16 @@ def test_page_comparison_flattening_and_raw_fp8_scale_bytes():
     rows = packed_rows(codes, scale_bytes.view(torch.float8_e4m3fn))
     slots = torch.tensor([4, 3])
     cache[slots // 4, slots % 4] = rows
-    assert torch.equal(read_paged_rows(cache, slots.flip(0)), rows.flip(0))
+    assert torch.equal(read_paged_rows(cache, slots.flip(0), page_size=4), rows.flip(0))
     assert torch.equal(rows[..., -1:], scale_bytes)
     assert torch.all(backing[..., 3:] == 255)
     with pytest.raises(ValueError, match="nonnegative"):
-        read_paged_rows(cache, torch.tensor([4, -1]))
+        read_paged_rows(cache, torch.tensor([4, -1]), page_size=4)
+    with pytest.raises(ValueError, match="one cache pool"):
+        read_paged_rows(cache.unsqueeze(0), slots, page_size=3)
+    with pytest.raises(ValueError, match="page_size"):
+        read_paged_rows(cache.transpose(0, 1), slots, page_size=4)
+    with pytest.raises(TypeError, match="int32 or int64"):
+        read_paged_rows(cache, slots.float(), page_size=4)
     with pytest.raises(ValueError, match="uint8"):
         packed_rows(codes.int(), scale_bytes.view(torch.float8_e4m3fn))

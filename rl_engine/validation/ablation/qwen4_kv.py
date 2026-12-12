@@ -30,6 +30,8 @@ def nvfp4_quantize(value: Tensor) -> tuple[Tensor, Tensor]:
     scale_bytes = clamped_fp8.view(torch.uint8).masked_fill(~torch.isfinite(amax), E4M3_NAN_BYTE)
     scales = scale_bytes.view(torch.float8_e4m3fn).contiguous()
 
+    # vLLM _store_qat_row uses 448 for non-finite groups but writes 0x7F for decode.
+    # Comparing against the stored NaN would clear every E2M1 magnitude nibble.
     s = clamped_fp8.float().unsqueeze(-1)
     code = (
         (abs_x > 0.25 * s).to(torch.int32)
@@ -145,8 +147,12 @@ def packed_rows(codes: Tensor, scales: Tensor) -> Tensor:
     return torch.cat((codes, scales.contiguous().view(torch.uint8)), dim=-1)
 
 
-def read_paged_rows(cache: Tensor, slots: Tensor) -> Tensor:
-    """Read nonnegative physical slots in the requested logical order."""
+def read_paged_rows(cache: Tensor, slots: Tensor, *, page_size: int) -> Tensor:
+    """Read one K or V pool in [pages, page_size, heads, row_bytes] layout."""
+    if cache.ndim != 4 or page_size <= 0 or cache.shape[1] != page_size:
+        raise ValueError("expected one cache pool shaped [pages, page_size, heads, row_bytes]")
+    if slots.dtype not in (torch.int32, torch.int64):
+        raise TypeError("physical slots must be int32 or int64")
     if (slots < 0).any():
         raise ValueError("physical slots must be nonnegative")
-    return cache[slots // cache.shape[1], slots % cache.shape[1]]
+    return cache[slots // page_size, slots % page_size]
