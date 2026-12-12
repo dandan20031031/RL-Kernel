@@ -38,6 +38,12 @@ def lowrank_trace(
     def store(value: Tensor, point: str) -> Tensor:
         return value if point == omit_cast else value.to(normalized.dtype).float()
 
+    if normalized.ndim != 2 or up_weight.ndim != 2 or down_weight.ndim != 2:
+        raise ValueError("normalized, down_weight and up_weight must be matrices")
+    if not normalized.shape[1] or normalized.shape[1] % STREAMS or not up_weight.shape[1]:
+        raise ValueError("expected a positive four-stream width and rank")
+    if down_weight.shape[1] != normalized.shape[1]:
+        raise ValueError("down_weight input width must equal normalized width")
     if up_weight.shape[0] != normalized.shape[-1]:
         raise ValueError("up_weight output width must equal normalized width")
     rank = up_weight.shape[1]
@@ -79,7 +85,11 @@ def write_back_trace(
 def first_drift(
     reference: Mapping[str, Tensor], actual: Mapping[str, Tensor]
 ) -> dict[str, str | int] | None:
-    """Find the first tensor with a raw bit difference in execution order."""
+    """Find the first raw bit difference in execution order.
+
+    Equal empty tensors have no differing bits. Benchmark callers must check
+    that they actually measured a nonempty workload before claiming parity.
+    """
     if reference.keys() != actual.keys():
         raise ValueError("trace tensor names differ")
     for name, expected in reference.items():

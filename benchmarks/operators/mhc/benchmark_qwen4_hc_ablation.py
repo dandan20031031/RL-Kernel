@@ -54,6 +54,8 @@ def _median_us(variants, stream):
 
 
 def _check(reference, variant, names):
+    if not names or any(t.numel() == 0 for t in reference):
+        raise ValueError(f"empty benchmark comparison for {names}")
     drift = first_drift(
         dict(zip(names, reference, strict=True)), dict(zip(names, variant, strict=True))
     )
@@ -177,6 +179,21 @@ def main():
             trace = lowrank_trace(x, down, up)
             strict_wb = write_back_trace(x, block, injection)
 
+            drift = {
+                name: first_drift(trace, lowrank_trace(x, down, up, omit_cast=name))
+                for name in CAST_POINTS
+            }
+            drift["stream_order"] = first_drift(
+                trace, lowrank_trace(x, down, up, stream_order=(3, 2, 1, 0))
+            )
+            early_rounding = first_drift(
+                {"residual": strict_wb},
+                {"residual": write_back_trace(x, block, injection, round_product=True)},
+            )
+            # Keep the snapshots outside graph capture and all timed regions.
+            shared = (x, block, injection, down, up, norm_weight)
+            names = ("x", "block", "injection", "down", "up", "norm_weight")
+            snapshots = tuple(t.clone() for t in shared)
             mix = {}
             write = {}
             if has_qw4_13:
@@ -243,13 +260,7 @@ def main():
                     }
                     vllm_shared_gemm_drift = first_drift(reference_outputs, shared_outputs)
 
-            drift = {
-                name: first_drift(trace, lowrank_trace(x, down, up, omit_cast=name))
-                for name in CAST_POINTS
-            }
-            drift["stream_order"] = first_drift(
-                trace, lowrank_trace(x, down, up, stream_order=(3, 2, 1, 0))
-            )
+            _check(snapshots, shared, names)
             with torch.no_grad():
                 mix_us = _median_us(mix, stream)
                 write_back_us = _median_us(write, stream)
@@ -264,10 +275,7 @@ def main():
                     "measured": vllm is not None,
                     "drift": vllm_cublas_drift,
                 },
-                "early_write_back_rounding": first_drift(
-                    {"residual": strict_wb},
-                    {"residual": write_back_trace(x, block, injection, round_product=True)},
-                ),
+                "early_write_back_rounding": early_rounding,
                 "mix_us": mix_us,
                 "write_back_us": write_back_us,
             }
@@ -276,6 +284,8 @@ def main():
                     t.detach().requires_grad_() for t in (x, block, norm_weight, injection)
                 )
                 row["combine_norm"] = _combine_benchmark(inputs, backend, vllm, stream)
+            # Never publish numbers if a warmup, capture, replay or combine mutated inputs.
+            _check(snapshots, shared, names)
             print(json.dumps(row), flush=True)
 
 

@@ -22,6 +22,16 @@ def test_cast_points_and_injection_follow_projection_order():
     assert first_drift(trace, changed) == {"tensor": "injection", "bit_mismatched_elements": 4}
 
 
+def test_projection_inputs_must_be_matrices_with_matching_width():
+    x = torch.ones((1, 16), dtype=torch.bfloat16)
+    down, up = torch.ones(4, 16), torch.ones(16, 4)
+    with pytest.raises(ValueError, match="down_weight input width"):
+        lowrank_trace(x, down[:, :-1], up)
+    for args in ((x[0], down, up), (x, down[0], up), (x, down, up[0])):
+        with pytest.raises(ValueError, match="matrices"):
+            lowrank_trace(*args)
+
+
 def test_gate_width_cannot_broadcast_across_hidden_dimension():
     x = torch.ones((1, 16), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="up_weight output width"):
