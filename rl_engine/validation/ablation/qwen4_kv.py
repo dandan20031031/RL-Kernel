@@ -48,14 +48,7 @@ def nvfp4_quantize(value: Tensor) -> tuple[Tensor, Tensor]:
     return packed, scales
 
 
-@torch.no_grad()
-def nvfp4_dequantize(
-    codes: Tensor,
-    scales: Tensor,
-    *,
-    out_dtype: torch.dtype = torch.bfloat16,
-) -> Tensor:
-    """Dequantize packed E2M1 bytes [..., D // 2] and E4M3FN scales [..., D // 16]."""
+def _check_packed_layout(codes: Tensor, scales: Tensor) -> None:
     if codes.dtype != torch.uint8:
         raise ValueError("codes must be uint8")
     if scales.dtype not in (torch.float8_e4m3fn, torch.uint8):
@@ -64,6 +57,17 @@ def nvfp4_dequantize(
         raise ValueError("codes and scales leading shapes must match")
     if codes.shape[-1] == 0 or codes.shape[-1] != scales.shape[-1] * (GROUP_SIZE // 2):
         raise ValueError("codes last dimension must equal 8 * scales.shape[-1]")
+
+
+@torch.no_grad()
+def nvfp4_dequantize(
+    codes: Tensor,
+    scales: Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> Tensor:
+    """Dequantize packed E2M1 bytes [..., D // 2] and E4M3FN scales [..., D // 16]."""
+    _check_packed_layout(codes, scales)
     scales_fp8 = (
         scales.contiguous().view(torch.float8_e4m3fn) if scales.dtype == torch.uint8 else scales
     )
@@ -117,11 +121,13 @@ def selected_gqa(
 ) -> tuple[Tensor, Tensor]:
     """FP32 GQA over ordered token indices, with negative entries masked.
 
-    Q is [rows, Q heads, D], K/V are [tokens, KV heads, D], and selection
+    Q is [rows, Q heads, D], K/V are sliced to [logical tokens, KV heads, D], and selection
     is [rows, visible tokens including padding]. Return output and natural-log LSE.
     """
     if key.shape != value.shape:
         raise ValueError("key and value shapes must match")
+    if selection.dtype not in (torch.int32, torch.int64):
+        raise TypeError("selection must be int32 or int64")
     grouped_query = query.float().unflatten(1, (key.shape[1], -1))
     valid = selection >= 0
     if key.shape[0] == 0:
@@ -131,6 +137,8 @@ def selected_gqa(
             grouped_query.new_zeros(query.shape),
             grouped_query.new_full(query.shape[:2], float("-inf")),
         )
+    if (selection >= key.shape[0]).any():
+        raise IndexError("selected token exceeds the logical KV length")
     indices = selection.clamp_min(0).long()
     scores = torch.einsum("rkgd,rskd->rkgs", grouped_query, key[indices].float())
     scores = (scores * query.shape[-1] ** -0.5).masked_fill(~valid[:, None, None, :], float("-inf"))
@@ -142,8 +150,7 @@ def selected_gqa(
 
 def packed_rows(codes: Tensor, scales: Tensor) -> Tensor:
     """Return vLLM's row bytes: packed E2M1 followed by E4M3 scale bytes."""
-    if codes.dtype != torch.uint8 or scales.element_size() != 1:
-        raise ValueError("codes must be uint8 and scales must use 1-byte elements")
+    _check_packed_layout(codes, scales)
     return torch.cat((codes, scales.contiguous().view(torch.uint8)), dim=-1)
 
 

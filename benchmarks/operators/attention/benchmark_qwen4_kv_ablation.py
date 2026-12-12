@@ -46,14 +46,14 @@ def _resolve_nvfp4_ops(parser, *, require_cuda_ext: bool):
         from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import (
             nvfp4_kv_roundtrip_cuda as roundtrip,
         )
-
-        probe = torch.zeros((1, DIM), device="cuda", dtype=torch.bfloat16)
-        roundtrip(probe)
-        return "qw4_21_cuda", quantize, dequantize, roundtrip
-    except (ImportError, RuntimeError, TypeError, AttributeError, OSError) as exc:
+    except (ImportError, OSError) as exc:
         if require_cuda_ext:
             parser.error(f"QW4-21 CUDA NVFP4 extension unavailable ({exc})")
         return "pytorch_reference", nvfp4_quantize, nvfp4_dequantize, nvfp4_roundtrip
+
+    # Once the wrapper imports, a failed kernel launch must fail the benchmark.
+    roundtrip(torch.zeros((1, HEADS, DIM), device="cuda", dtype=torch.bfloat16))
+    return "qw4_21_cuda", quantize, dequantize, roundtrip
 
 
 def _edge_fixture(rand):
@@ -66,7 +66,8 @@ def _edge_fixture(rand):
 
 
 def _check_pages(write, quantize, dequantize, roundtrip, key, value):
-    slots = torch.tensor([15, 16, -1, 47, 5], device=key.device)
+    # Leave the last physical slot untouched to detect accidental -1 indexing.
+    slots = torch.tensor([15, 16, -1, 46, 5], device=key.device)
     active = slots >= 0
     # Compare payload bytes directly, independently of NaN propagation on decode.
     probe = key[:1].clone()
@@ -132,7 +133,8 @@ def _quantization_drift(rand, roundtrip):
 
 def _benchmark_readers(write, roundtrip, rand):
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+
+    major = torch.cuda.get_device_capability()[0]
 
     # 512 compressed 4-token QSA blocks (2048 tokens) + 3-token causal tail = 2051 logical tokens,
     # mapped onto cdiv(2051, 16) = 129 physical 16-token KV cache pages via `table`.
@@ -152,9 +154,14 @@ def _benchmark_readers(write, roundtrip, rand):
         (x.float() / s).clamp(-limit, limit).to(torch.float8_e4m3fn)
         for x, s in zip(bf16, scales, strict=True)
     )
-    fp4 = tuple(torch.zeros_like(x[..., : DIM * 9 // 16], dtype=torch.uint8) for x in bf16)
-    for cache, tensor in zip(fp4, (key, value), strict=True):
-        write(cache, slots, tensor[:length])
+    if major in (11, 12):
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+
+        fp4 = tuple(torch.zeros_like(x[..., : DIM * 9 // 16], dtype=torch.uint8) for x in bf16)
+        for cache, tensor in zip(fp4, (key, value), strict=True):
+            write(cache, slots, tensor[:length])
+    else:
+        print(json.dumps({"nvfp4_reader_skipped_major": major}), flush=True)
     references = kv_variants(
         key[:length], value[:length], roundtrip, k_scale=scales[0], v_scale=scales[1]
     )
@@ -186,10 +193,11 @@ def _benchmark_readers(write, roundtrip, rand):
                 v_scale=scales[1],
                 **kwargs,
             ),
-            "nvfp4_kv": partial(
-                qsa_nvfp4_triton, query, *fp4, *shared, positions, compress_ratio, out, gate
-            ),
         }
+        if major in (11, 12):
+            runs["nvfp4_kv"] = partial(
+                qsa_nvfp4_triton, query, *fp4, *shared, positions, compress_ratio, out, gate
+            )
         drift = {}
         for name, run in runs.items():
             out.fill_(float("nan"))
@@ -318,19 +326,7 @@ def main():
         print(json.dumps({"tokens": tokens, **times}), flush=True)
 
     if vllm_write is not None:
-        capability_major = torch.cuda.get_device_capability()[0]
-        if capability_major in (11, 12):
-            _benchmark_readers(vllm_write, roundtrip, rand)
-        else:
-            print(
-                json.dumps(
-                    {
-                        "reader_benchmark_skipped_major": capability_major,
-                        "reason": "qsa_nvfp4_triton reader benchmark targets SM110/SM120",
-                    }
-                ),
-                flush=True,
-            )
+        _benchmark_readers(vllm_write, roundtrip, rand)
 
 
 if __name__ == "__main__":

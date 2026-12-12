@@ -119,6 +119,10 @@ def test_selected_attention_preserves_gqa_head_mapping_and_masks_partial_blocks(
     torch.testing.assert_close(routed_out[0, :2], routed_v[0, 0].float().expand(2, -1))
     torch.testing.assert_close(routed_out[0, 2:], routed_v[1, 1].float().expand(2, -1))
 
+    with pytest.raises(IndexError, match="logical KV length"):
+        selected_gqa(query[:1], key[:4], value[:4], selection[:1])
+    with pytest.raises(TypeError, match="selection"):
+        selected_gqa(query, key, value, selection.float())
     empty_kv = key[:0]
     empty_out, empty_lse = selected_gqa(query[:1], empty_kv, empty_kv, selection[2:])
     assert torch.count_nonzero(empty_out) == 0
@@ -131,16 +135,20 @@ def test_selected_attention_preserves_gqa_head_mapping_and_masks_partial_blocks(
 
 def test_page_comparison_flattening_and_raw_fp8_scale_bytes():
     # A non-contiguous K view of a page with K and V inline in each cache row.
-    backing = torch.full((3, 4, 2, 6), 255, dtype=torch.uint8)
-    cache = backing[..., :3]
-    codes = torch.tensor([[[0x08, 0x29], [1, 2]], [[3, 4], [5, 6]]], dtype=torch.uint8)
+    backing = torch.full((3, 4, 2, 18), 255, dtype=torch.uint8)
+    cache = backing[..., :9]
+    codes = torch.arange(32, dtype=torch.uint8).reshape(2, 2, 8)
     scale_bytes = torch.tensor([[[0x7F], [0x38]], [[0x01], [0x08]]], dtype=torch.uint8)
     rows = packed_rows(codes, scale_bytes.view(torch.float8_e4m3fn))
     slots = torch.tensor([4, 3])
     cache[slots // 4, slots % 4] = rows
     assert torch.equal(read_paged_rows(cache, slots.flip(0), page_size=4), rows.flip(0))
     assert torch.equal(rows[..., -1:], scale_bytes)
-    assert torch.all(backing[..., 3:] == 255)
+    assert torch.all(backing[..., 9:] == 255)
+    with pytest.raises(ValueError, match="last dimension"):
+        packed_rows(codes[..., :-1], scale_bytes)
+    with pytest.raises(ValueError, match="leading shapes"):
+        packed_rows(codes, scale_bytes[:1])
     with pytest.raises(ValueError, match="nonnegative"):
         read_paged_rows(cache, torch.tensor([4, -1]), page_size=4)
     with pytest.raises(ValueError, match="one cache pool"):
