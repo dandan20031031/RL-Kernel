@@ -9,6 +9,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from rl_engine.models.glm_loop import checkpoint_identity as identity
 from rl_engine.models.glm_loop import mxfp8_release_loader as loader
 from rl_engine.moe.mx_format import MXTensor
 
@@ -135,7 +136,6 @@ def test_loaded_byte_mismatch():
 
 
 def pin_snapshot(root, monkeypatch):
-    identity = pytest.importorskip("rl_engine.models.glm_loop.checkpoint_identity")
     files = {}
     for path in root.iterdir():
         raw = path.read_bytes()
@@ -179,7 +179,7 @@ def test_pin_checked_before_use(pinned, file):
     or torch.cuda.get_device_capability() < (8, 9),
     reason="requires NVIDIA SM89+",
 )
-def test_cuda_load_and_dynamic_activation(tmp_path):
+def test_cuda_load_and_dynamic_activation(pinned):
     from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant as cuda
 
     if cuda.backend_name() == "jit":
@@ -187,11 +187,7 @@ def test_cuda_load_and_dynamic_activation(tmp_path):
 
         if not CUDA_HOME or not is_ninja_available():
             pytest.skip("CUDA activation JIT needs nvcc and Ninja")
-    data = tensors()
-    save_file(data, tmp_path / SHARD)
-    items = list(
-        loader._read_shard(tmp_path / SHARD, set(data), {PROJ: SCALE}, torch.device("cuda"))
-    )
+    items = list(loader.load_release(pinned, shards=[SHARD], device="cuda"))
     item = next(w for w in items if w.name == PROJ)
     assert item.activation_backend.endswith(".mxfp8_act_quant_forward")
     assert item.weight.codes.is_cuda and item.weight.scales.is_cuda
@@ -238,8 +234,6 @@ def test_wrong_activation_device(monkeypatch):
 
 
 def test_inconsistent_scale_assignment(pinned, monkeypatch):
-    from rl_engine.models.glm_loop import checkpoint_identity as identity
-
     index = json.loads((pinned / INDEX).read_bytes())
     index["weight_map"][SCALE] = "second.safetensors"
     raw = json.dumps(index).encode()
@@ -301,4 +295,55 @@ def test_only_requested_shards_need_to_be_local(tmp_path, monkeypatch):
     files[missing] = {"sha256": "0" * 64, "size": 1}
     assert [w.name for w in loader.load_release(tmp_path, shards=[SHARD])] == [PROJ]
     with pytest.raises(FileNotFoundError, match=missing):
+        list(loader.load_release(tmp_path))
+
+
+@pytest.mark.parametrize("field", ["codes", "scales"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_dequantizer_cannot_modify_packed_weights(pinned, monkeypatch, field, when):
+    original = loader.mx_dequantize
+
+    def corrupt(mx):
+        if when == "before":
+            getattr(mx, field)[0, 0] ^= 1
+        out = original(mx)
+        if when == "after":
+            getattr(mx, field)[0, 0] ^= 1
+        return out
+
+    monkeypatch.setattr(loader, "mx_dequantize", corrupt)
+    with pytest.raises(ValueError, match="loaded bytes differ") as error:
+        list(loader.load_release(pinned))
+    expected = SCALE if field == "scales" else PROJ
+    assert str(error.value).startswith(f"{expected}:")
+
+
+@pytest.mark.parametrize("field", ["shape", "elem_format"])
+def test_activation_metadata_must_match_reference(monkeypatch, field):
+    from dataclasses import replace
+
+    from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant as cuda
+
+    def wrong_layout(x):
+        mx = loader.mx_quantize(x, "e4m3")
+        return replace(mx, **{field: (1, 128) if field == "shape" else "e2m1"})
+
+    monkeypatch.setattr(cuda, "mxfp8_act_quant_fwd_cuda", wrong_layout)
+    monkeypatch.setattr(cuda, "backend", lambda: cuda)
+    with pytest.raises(ValueError, match="activation.*layout"):
+        loader._check_activation(64, CPU)
+
+
+def test_wrong_scale_name_in_same_shard(tmp_path, monkeypatch):
+    other = PROJ.replace("up_proj", "gate_proj")
+    data = tensors()
+    data[other] = data[PROJ].clone()
+    data[other + "_scale_inv"] = data[SCALE].flip(1)
+    save_file(data, tmp_path / SHARD)
+    (tmp_path / INDEX).write_text(json.dumps({"weight_map": dict.fromkeys(data, SHARD)}))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": CONFIG}))
+    pin_snapshot(tmp_path, monkeypatch)
+    swapped = {PROJ: other + "_scale_inv", other: SCALE}
+    monkeypatch.setattr(identity, "map_scales", lambda root: swapped)
+    with pytest.raises(ValueError, match="unexpected scale name"):
         list(loader.load_release(tmp_path))

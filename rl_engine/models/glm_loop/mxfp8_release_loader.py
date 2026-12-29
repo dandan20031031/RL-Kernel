@@ -17,6 +17,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
+from rl_engine.models.glm_loop import checkpoint_identity as identity
 from rl_engine.moe.mx_format import MX_BLOCK, MXTensor, mx_dequantize, mx_quantize
 
 _RELEASE = "zai-org/GLM-5.4"
@@ -84,10 +85,13 @@ def _load_pair(
         raise ValueError(f"{name}: reserved UE8M0 exponent 255")
 
     codes = weight.view(torch.uint8)
-    mx = MXTensor(codes.to(device), scale.to(device), "e4m3", tuple(weight.shape))
+    # Keep the shard bytes independent even on CPU so in-place writes are detectable.
+    mx = MXTensor(
+        codes.to(device, copy=True), scale.to(device, copy=True), "e4m3", tuple(weight.shape)
+    )
+    decoded = mx_dequantize(mx)
     _check_bytes(name, codes, mx.codes)
     _check_bytes(f"{name}_scale_inv", scale, mx.scales)
-    decoded = mx_dequantize(mx)
     if (
         decoded.shape != weight.shape
         or decoded.dtype != torch.float32
@@ -122,6 +126,8 @@ def _check_activation(k: int, device: torch.device) -> str:
     expected = mx_quantize(probe, "e4m3")
     inputs = probe.to(device)
     actual = cuda.mxfp8_act_quant_fwd_cuda(inputs)
+    if actual.shape != expected.shape or actual.elem_format != expected.elem_format:
+        raise ValueError("activation quantizer returned an invalid layout")
     if actual.codes.device != inputs.device or actual.scales.device != inputs.device:
         raise ValueError("activation quantizer returned data on the wrong device")
     _check_bytes("activation codes", expected.codes, actual.codes)
@@ -179,21 +185,19 @@ def load_release(
         not torch.cuda.is_available() or torch.cuda.get_device_capability(target) < (8, 9)
     ):
         raise ValueError("CUDA MXFP8 activation quantization requires SM89+")
-    try:
-        from rl_engine.models.glm_loop.checkpoint_identity import map_scales, verify_files
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("load_release requires GLM-5.4 row 01 (checkpoint_identity)") from exc
 
-    verify_files(root, _RELEASE, ["config.json", _INDEX])
+    identity.verify_files(root, _RELEASE, ["config.json", _INDEX])
     _check_config(json.loads((root / "config.json").read_bytes()).get("quantization_config"))
     index = json.loads((root / _INDEX).read_bytes())["weight_map"]
-    scales = map_scales(root)
+    scales = identity.map_scales(root)
     members: dict[str, set[str]] = defaultdict(set)
     for name, shard in index.items():
         members[shard].add(name)
     if not scales:
         raise ValueError("release contains no MXFP8 pairs")
     for name, scale in scales.items():
+        if scale != f"{name}_scale_inv":
+            raise ValueError(f"{name}: unexpected scale name {scale}")
         if index[name] != index[scale]:
             raise ValueError(f"{name}: scale is in another shard")
 
@@ -209,5 +213,5 @@ def load_release(
         if shard not in members:
             raise ValueError(f"{shard}: not in the release index")
     for shard in selected:
-        verify_files(root, _RELEASE, [shard])
+        identity.verify_files(root, _RELEASE, [shard])
         yield from _read_shard(root / shard, members[shard], scales, target)
