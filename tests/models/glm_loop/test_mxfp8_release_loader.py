@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import weakref
 
 import pytest
 import torch
@@ -158,7 +159,7 @@ def test_pinned_release_and_subset(pinned):
     all_items = list(loader.load_release(pinned))
     assert {item.name for item in all_items} == {PROJ, GATE}
     assert len(list(loader.load_release(pinned, shards=[SHARD]))) == 2
-    for bad in ([], [SHARD, SHARD], ["other.safetensors"], SHARD, [[]]):
+    for bad in ([], [SHARD, SHARD], ["other.safetensors"], SHARD, [[]], {SHARD: False}, True):
         with pytest.raises(ValueError, match="distinct shards|release index"):
             list(loader.load_release(pinned, shards=bad))
 
@@ -347,3 +348,65 @@ def test_wrong_scale_name_in_same_shard(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, "map_scales", lambda root: swapped)
     with pytest.raises(ValueError, match="unexpected scale name"):
         list(loader.load_release(tmp_path))
+
+
+@pytest.mark.parametrize("field", ["codes", "scales"])
+def test_activation_must_refresh_on_new_input(monkeypatch, field):
+    from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant as cuda
+
+    previous = None
+
+    def reuse_first(x):
+        nonlocal previous
+        mx = loader.mx_quantize(x, "e4m3")
+        if previous is None:
+            previous = getattr(mx, field).clone()
+        else:
+            getattr(mx, field).copy_(previous)
+        return mx
+
+    monkeypatch.setattr(cuda, "mxfp8_act_quant_fwd_cuda", reuse_first)
+    monkeypatch.setattr(cuda, "backend", lambda: cuda)
+    with pytest.raises(ValueError, match=f"activation {field}: loaded bytes"):
+        loader._check_activation(64, CPU)
+
+
+def test_stream_releases_previous_weight_before_next_decode(tmp_path, monkeypatch):
+    data = tensors()
+    other = PROJ.replace("up_proj", "gate_proj")
+    data[other] = data[PROJ].clone()
+    data[other + "_scale_inv"] = data[SCALE].clone()
+    save_file(data, tmp_path / SHARD)
+    pairs = {PROJ: SCALE, other: other + "_scale_inv"}
+    previous = []
+    original = loader._load_pair
+
+    def check_released(*args):
+        assert all(ref() is None for ref in previous)
+        return original(*args)
+
+    monkeypatch.setattr(loader, "_load_pair", check_released)
+    for item in loader._read_shard(tmp_path / SHARD, set(data), pairs, CPU):
+        if item.dequantized is None:
+            previous.append(weakref.ref(item.weight))
+        else:
+            previous.extend(map(weakref.ref, (item.weight.codes, item.dequantized)))
+        del item
+    assert len(previous) == 5
+
+
+@pytest.mark.parametrize("requested, expected", [("cuda", "cuda:1"), ("cuda:0", "cuda:0")])
+def test_cuda_device_is_resolved_for_the_stream(pinned, monkeypatch, requested, expected):
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    devices = []
+
+    def capture(path, names, scales, device):
+        devices.append(device)
+        return iter(())
+
+    monkeypatch.setattr(loader, "_read_shard", capture)
+    list(loader.load_release(pinned, device=requested))
+    assert devices == [torch.device(expected)]

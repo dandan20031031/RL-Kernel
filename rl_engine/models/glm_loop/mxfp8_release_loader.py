@@ -118,20 +118,22 @@ def _load_pair(
 
 
 def _check_activation(k: int, device: torch.device) -> str:
-    """Run the RL-Kernel CUDA quantizer on two different dynamic ranges."""
+    """Check that changing values at the same shape refreshes both codes and scales."""
     from rl_engine.kernels.ops.cuda.moe import mxfp8_act_quant as cuda
 
     x = (torch.arange(k, device="cpu") % 71 - 32).to(torch.bfloat16)
     probe = torch.stack((x, x.flip(0) / 16))
-    expected = mx_quantize(probe, "e4m3")
-    inputs = probe.to(device)
-    actual = cuda.mxfp8_act_quant_fwd_cuda(inputs)
-    if actual.shape != expected.shape or actual.elem_format != expected.elem_format:
-        raise ValueError("activation quantizer returned an invalid layout")
-    if actual.codes.device != inputs.device or actual.scales.device != inputs.device:
-        raise ValueError("activation quantizer returned data on the wrong device")
-    _check_bytes("activation codes", expected.codes, actual.codes)
-    _check_bytes("activation scales", expected.scales, actual.scales)
+    # Change sign and exponent so reusing either output from the first call fails.
+    for batch in (probe, -probe / 8):
+        expected = mx_quantize(batch, "e4m3")
+        inputs = batch.to(device)
+        actual = cuda.mxfp8_act_quant_fwd_cuda(inputs)
+        if actual.shape != expected.shape or actual.elem_format != expected.elem_format:
+            raise ValueError("activation quantizer returned an invalid layout")
+        if actual.codes.device != inputs.device or actual.scales.device != inputs.device:
+            raise ValueError("activation quantizer returned data on the wrong device")
+        _check_bytes("activation codes", expected.codes, actual.codes)
+        _check_bytes("activation scales", expected.scales, actual.scales)
     return f"{cuda.backend().__name__}.mxfp8_act_quant_forward"
 
 
@@ -160,6 +162,7 @@ def _read_shard(
                 ):
                     raise ValueError(f"{name}: non-finite {label} exclusion")
                 yield LoadedWeight(name, loaded, None, None)
+                del loaded
                 continue
 
             mx, decoded = _load_pair(name, tensor, shard.get_tensor(scales[name]), device)
@@ -167,6 +170,8 @@ def _read_shard(
             if device.type == "cuda" and k not in backends:
                 backends[k] = _check_activation(k, device)
             yield LoadedWeight(name, mx, decoded, backends.get(k))
+            # Release the previous matrix before allocating the next FP32 decode.
+            del mx, decoded
 
 
 def load_release(
@@ -175,8 +180,9 @@ def load_release(
     """Verify row 01 pins and stream one logical tensor at a time from selected shards.
 
     Consume the iterator to completion to qualify the selection. Omit shards for the
-    complete release. CUDA checks the actual activation quantizer once per input
-    width in each shard. CPU runs only the load and dequantization checks.
+    complete release. CUDA checks two batches per input width in each shard
+    on the device selected at the start of iteration. CPU runs only the load
+    and dequantization checks.
     """
     target = torch.device(device)
     if target.type not in ("cpu", "cuda") or (target.type == "cuda" and torch.version.hip):
@@ -185,6 +191,8 @@ def load_release(
         not torch.cuda.is_available() or torch.cuda.get_device_capability(target) < (8, 9)
     ):
         raise ValueError("CUDA MXFP8 activation quantization requires SM89+")
+    if target.type == "cuda" and target.index is None:
+        target = torch.device("cuda", torch.cuda.current_device())
 
     identity.verify_files(root, _RELEASE, ["config.json", _INDEX])
     _check_config(json.loads((root / "config.json").read_bytes()).get("quantization_config"))
@@ -201,10 +209,13 @@ def load_release(
         if index[name] != index[scale]:
             raise ValueError(f"{name}: scale is in another shard")
 
+    if shards is not None and (
+        not isinstance(shards, Sequence) or isinstance(shards, (str, bytes))
+    ):
+        raise ValueError("expected a sequence of distinct shards")
     selected = tuple(sorted(members)) if shards is None else tuple(shards)
     if (
-        isinstance(shards, (str, bytes))
-        or not selected
+        not selected
         or any(not isinstance(key, str) for key in selected)
         or len(set(selected)) != len(selected)
     ):
